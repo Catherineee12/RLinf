@@ -199,13 +199,34 @@ class LiberoEnv(gym.Env):
 
         current_type_val = get_libero_type()
 
+        safety_repo_path = os.environ.get("LIBERO_SAFETY_REPO_PATH")
+        standard_repo_path = os.environ.get("LIBERO_REPO_PATH")
         for env_fn_param in env_fn_params:
 
-            def env_fn(param=env_fn_param, _type_val=current_type_val):
+            def env_fn(
+                param=env_fn_param,
+                _type_val=current_type_val,
+                _safety_repo_path=safety_repo_path,
+                _standard_repo_path=standard_repo_path,
+            ):               
                 os.environ["LIBERO_TYPE"] = _type_val
                 seed = param.pop("seed")
+                controller_profile = param.pop(
+                    "_rlinf_controller_profile", "native"
+                )
+                if _type_val == "safety":
+                    from rlinf.envs import _configure_libero_safety
 
-                if _type_val in ["pro", "plus"]:
+                    _configure_libero_safety({"repo_path": _safety_repo_path})
+                    if param.pop("counterfactual_obstacle_eval", False):
+                        from rlinf.envs.libero_safety.ghost_obstacle_env import (
+                            GhostObstacleOffScreenRenderEnv as WorkerEnv,
+                        )
+                    else:
+                        from libero.libero.envs import (
+                            OffScreenRenderEnv as WorkerEnv,
+                        )
+                elif _type_val in ["pro", "plus"]:
                     sys.path[:] = [p for p in sys.path if "opt/libero" not in p]
 
                     pkg_name = f"libero{_type_val}"
@@ -239,7 +260,21 @@ class LiberoEnv(gym.Env):
                         print(f"[Worker Env Error] {e}")
                         raise e
                 else:
+                    from rlinf.envs.libero.standard_config import (
+                        configure_standard_libero,
+                    )
+
+                    configure_standard_libero({"repo_path": _standard_repo_path})
                     from libero.libero.envs import OffScreenRenderEnv as WorkerEnv
+
+                if controller_profile != "native":
+                    from rlinf.envs.libero.controller_profile import (
+                        with_controller_profile,
+                    )
+
+                    WorkerEnv = with_controller_profile(
+                        WorkerEnv, controller_profile
+                    )
 
                 env = WorkerEnv(**param)
                 env.seed(seed)
@@ -248,6 +283,12 @@ class LiberoEnv(gym.Env):
             env_fns.append(env_fn)
         return env_fns
 
+     @staticmethod
+    def _get_bddl_file_path(task, bddl_root):
+        path_parts = [bddl_root, task.problem_folder]
+        if hasattr(task, "level"):
+            path_parts.append(f"L{task.level}")
+        return os.path.join(*path_parts, task.bddl_file)
     def get_env_fn_params(self, env_idx=None):
         env_fn_params = []
         base_env_args = OmegaConf.to_container(self.cfg.init_params, resolve=True)
@@ -308,7 +349,7 @@ class LiberoEnv(gym.Env):
             task = self.task_suite.get_task(self.task_ids[env_id])
             folder_name = task.problem_folder
             file_name = task.bddl_file
-            original_path = os.path.join(bddl_root, folder_name, file_name)
+            original_path = self._get_bddl_file_path(task, bddl_root)
 
             final_path = original_path
 
@@ -432,13 +473,24 @@ class LiberoEnv(gym.Env):
                         else:
                             final_path = self._generator.choice(all_candidates)
 
-            env_fn_params.append(
-                {
-                    **base_env_args,
-                    "bddl_file_name": final_path,
-                    "seed": self.seed,
-                }
+            env_params = {
+                **base_env_args,
+                "bddl_file_name": final_path,
+                "seed": self.seed,
+            }
+            env_params["_rlinf_controller_profile"] = (
+                "standard"
+                if variant == "standard"
+                else self.cfg.get("controller_profile", "native")
             )
+             if variant == "safety" and self.cfg.get(
+                "counterfactual_obstacle_eval", False
+            ):
+                env_params["counterfactual_obstacle_eval"] = True
+                env_params["ghost_contact_margin"] = float(
+                    self.cfg.get("ghost_contact_margin", 0.0)
+                )
+            env_fn_params.append(env_params)
             # LIBERO-PRO: use selected BDDL language (not original suite task.language)
             # and remember the perturbation folder for pruned_init loading.
             pert_folder = os.path.basename(os.path.dirname(os.path.abspath(final_path)))
@@ -466,11 +518,31 @@ class LiberoEnv(gym.Env):
         self._pert_init_folders = pert_init_folders
         return env_fn_params
 
+        def _get_task_init_states(self, task_id):
+        task = self.task_suite.get_task(task_id)
+        if not hasattr(task, "level"):
+            return self.task_suite.get_task_init_states(task_id)
+
+        from libero.libero import get_libero_path
+
+        init_states_path = os.path.join(
+            get_libero_path("init_states"),
+            task.problem_folder,
+            f"L{task.level}",
+            task.init_states_file,
+        )
+        if not os.path.isfile(init_states_path):
+            raise FileNotFoundError(
+                f"Missing LIBERO-Safety init states for task {task.name!r}: "
+                f"{init_states_path}"
+            )
+        return torch.load(init_states_path, weights_only=False)
+
     def _compute_total_num_group_envs(self):
         self.total_num_group_envs = 0
         self.trial_id_bins = []
         for task_id in range(self.task_suite.get_num_tasks()):
-            task_num_trials = len(self.task_suite.get_task_init_states(task_id))
+            task_num_trials = len(self._get_task_init_states(task_id))
             self.trial_id_bins.append(task_num_trials)
             self.total_num_group_envs += task_num_trials
         self.cumsum_trial_id_bins = np.cumsum(self.trial_id_bins)
@@ -672,9 +744,7 @@ class LiberoEnv(gym.Env):
             return init_state
 
         init_state = [
-            self.task_suite.get_task_init_states(self.task_ids[env_id])[
-                self.trial_ids[env_id]
-            ]
+            self._get_task_init_states(self.task_ids[env_id])[self.trial_ids[env_id]]
             for env_id in env_idx
         ]
         return init_state
@@ -888,6 +958,9 @@ class LiberoEnv(gym.Env):
             width=width,
             depth=depth,
         )
+    def _process_step_infos(self, infos):
+        """Normalize environment-specific step infos before reward calculation."""
+        return infos
 
     def step(self, actions=None, auto_reset=True):
         """Step the environment with the given actions."""
@@ -898,6 +971,7 @@ class LiberoEnv(gym.Env):
         raw_obs, _reward, terminations, info_lists = self.env.step(actions)
         self.current_raw_obs = raw_obs
         infos = list_of_dict_to_dict_of_list(info_lists)
+        infos = self._process_step_infos(infos)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
         obs = self._wrap_obs(raw_obs)
 

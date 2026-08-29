@@ -31,10 +31,9 @@ class LeRobotBehaviorDataConfig(DataConfigFactory):
     """
 
     extra_delta_transform: bool = False
-    extract_state_from_proprio: bool = False
-    use_all_wrist_images: bool = False
-    use_quantile_norm: bool = False
-
+    image_key: str = "image"
+    wrist_image_key: str = "wrist_image"
+    state_key: str = "state"
     @override
     def create(
         self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig
@@ -54,6 +53,9 @@ class LeRobotBehaviorDataConfig(DataConfigFactory):
                         "observation/image": "image",
                         "observation/wrist_image": "wrist_image",
                         "observation/state": "state",
+                        "observation/image": self.image_key,
+                        "observation/wrist_image": self.wrist_image_key,
+                        "observation/state": self.state_key,
                         "actions": "actions",
                         "prompt": "prompt",
                     }

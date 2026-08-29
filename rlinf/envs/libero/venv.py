@@ -156,7 +156,32 @@ def _worker(
             elif cmd == "reconfigure":
                 env.close()
                 seed = data.pop("seed")
-                env = OffScreenRenderEnv(**data)
+                controller_profile = data.pop(
+                    "_rlinf_controller_profile", "native"
+                )
+                worker_env_cls = OffScreenRenderEnv
+                if get_libero_type() == "safety":
+                    if data.pop("counterfactual_obstacle_eval", False):
+                        from rlinf.envs.libero_safety.ghost_obstacle_env import (
+                            GhostObstacleOffScreenRenderEnv,
+                        )
+
+                        worker_env_cls = GhostObstacleOffScreenRenderEnv
+                    else:
+                        from libero.libero.envs import (
+                            OffScreenRenderEnv as SafetyOffScreenRenderEnv,
+                        )
+
+                        worker_env_cls = SafetyOffScreenRenderEnv
+                if controller_profile != "native":
+                    from rlinf.envs.libero.controller_profile import (
+                        with_controller_profile,
+                    )
+
+                   worker_env_cls = with_controller_profile(
+                        worker_env_cls, controller_profile
+                    )
+                env = worker_env_cls(**data)
                 env.seed(seed)
                 p.send(None)
             elif cmd == "get_camera_meta":
